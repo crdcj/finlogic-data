@@ -14,6 +14,7 @@ from src.config import FINANCIALS_PARQUET, RELEASE_STAGING_DIR, TRADED_COMPANIES
 
 ensure_directories()
 DATA_PATH = RELEASE_STAGING_DIR
+MAX_DAYS_BACK = 10
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -172,12 +173,20 @@ def get_listed_df():
     return df
 
 
+def save_last_trades_file() -> Optional[Path]:
+    """Baixar o arquivo do último pregão disponível, a partir de ontem.
+
+    Volta no tempo para passar por fins de semana, feriados e falhas da B3.
+    """
+    for days_ago in range(1, MAX_DAYS_BACK + 1):
+        filepath = save_trades_file(date.today() - timedelta(days=days_ago))
+        if filepath is not None:
+            return filepath
+    return None
+
+
 def build_trades_df() -> Optional[pl.DataFrame]:
-    today = date.today()
-    # The job runs at night, so we need to get the trades from the previous day.
-    session_date = today - timedelta(days=1)
-    # session_date = date(2023, 7, 21)  # Test date
-    trades_filepath = save_trades_file(session_date)
+    trades_filepath = save_last_trades_file()
     if trades_filepath is None:
         return None
     raw_df = read_raw_file(trades_filepath)
@@ -191,7 +200,10 @@ def build_trades_df() -> Optional[pl.DataFrame]:
 def run():
     trades_df = build_trades_df()
     if trades_df is None:
-        print("Não há arquivo de sessão nessa data: 'trades.parquet' não foi atualizado")
+        print(
+            f"Nenhum pregão nos últimos {MAX_DAYS_BACK} dias: "
+            "'trades.parquet' não foi atualizado"
+        )
         if TRADED_COMPANIES_JSON.exists():
             traded_companies = json.loads(TRADED_COMPANIES_JSON.read_text(encoding="utf-8"))
         else:
