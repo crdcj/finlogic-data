@@ -1,16 +1,20 @@
 import io
 import re
 import zipfile as zf
-from typing import List
+from pathlib import Path
 
 import polars as pl
 import polars.selectors as cs
 import requests
 from requests.adapters import HTTPAdapter
-from src.config import CVM_RAW_DIR, FINANCIALS_PARQUET, PROCESSED_DIR, ensure_directories
 from urllib3.util.retry import Retry
 
-pl.enable_string_cache()
+from src.config import (
+    CVM_RAW_DIR,
+    FINANCIALS_PARQUET,
+    PROCESSED_DIR,
+    ensure_directories,
+)
 
 ensure_directories()
 
@@ -30,7 +34,7 @@ FILE_SIZE_TIMEOUT = (10, 60)
 DOWNLOAD_TIMEOUT = (10, 300)
 
 
-def get_file_urls_in_page(cvm_url) -> List[str]:
+def get_file_urls_in_page(cvm_url) -> list[str]:
     """Return a list of available CVM files.
 
     File example:
@@ -39,7 +43,7 @@ def get_file_urls_in_page(cvm_url) -> List[str]:
     """
     available_files = []
     response = session.get(cvm_url, timeout=PAGE_TIMEOUT)
-    if response.status_code != 200:
+    if response.status_code != requests.codes.ok:
         return available_files
     # Use a regular expression to match and extract all the file links
     matches = re.findall(r'href="(.+\.zip)"', response.text)
@@ -51,7 +55,7 @@ def get_file_urls_in_page(cvm_url) -> List[str]:
     return available_file_urls
 
 
-def get_file_urls() -> List[str]:
+def get_file_urls() -> list[str]:
     """Return a list of all available CVM files."""
     URL_DFP = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/DFP/DADOS/"
     URL_ITR = "https://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/ITR/DADOS/"
@@ -69,7 +73,7 @@ def get_url_file_size(url: str) -> int:
     return file_size
 
 
-def build_changed_urls(file_urls: List[str]) -> List[str]:
+def build_changed_urls(file_urls: list[str]) -> list[str]:
     changed_urls = []
     for file_url in file_urls:
         filename = file_url.split("/")[-1]
@@ -88,7 +92,7 @@ def build_changed_urls(file_urls: List[str]) -> List[str]:
     return changed_urls
 
 
-def update_raw_files(changed_urls: List[str]):
+def update_raw_files(changed_urls: list[str]):
     for url in changed_urls:
         filename = url.split("/")[-1]
         response = session.get(url, timeout=DOWNLOAD_TIMEOUT)
@@ -99,7 +103,21 @@ def update_raw_files(changed_urls: List[str]):
         print(f"{filename} updated in bronze cache")
 
 
-def build_filenames_to_process(changed_urls: List[str]) -> List[str]:
+def get_processed_paths() -> list[Path]:
+    """Return the silver files that p2 can use.
+
+    An older version dropped the zero values that p2 needs. Files without any
+    zero were written by it and have to be processed again.
+    """
+    has_zeros = (pl.col("acc_value") == 0).any()
+    return [
+        path
+        for path in sorted(PROCESSED_DIR.glob("*.parquet"))
+        if pl.scan_parquet(path).select(has_zeros).collect().item()
+    ]
+
+
+def build_filenames_to_process(changed_urls: list[str]) -> list[str]:
     """Return a list of files to be processed."""
     changed_filenames = [url.split("/")[-1] for url in changed_urls]
     changed_base_names = [filename.split(".")[0] for filename in changed_filenames]
@@ -109,7 +127,7 @@ def build_filenames_to_process(changed_urls: List[str]) -> List[str]:
     raw_base_names = [filename.split(".")[0] for filename in raw_filenames]
     raw_set = set(raw_base_names)
 
-    processed_filenames = sorted(path.name for path in PROCESSED_DIR.glob("*.parquet"))
+    processed_filenames = [path.name for path in get_processed_paths()]
     processed_base_names = [filename.split(".")[0] for filename in processed_filenames]
     processed_set = set(processed_base_names)
 
@@ -176,7 +194,6 @@ def process_df(df: pl.DataFrame, filename: str) -> pl.DataFrame:
     # Sometimes acc_value can be read as string.
     df = (
         df.with_columns(pl.col("acc_value").cast(pl.Float64))
-        .filter(pl.col("acc_value") != 0)
         .filter(pl.col("acc_value").is_not_null())
         .with_columns(
             pl.col("currency_unit").replace_strict(map_dic, return_dtype=pl.Int32)
@@ -241,13 +258,31 @@ def process_df(df: pl.DataFrame, filename: str) -> pl.DataFrame:
     else:
         df = df.with_columns(pl.lit(None).cast(pl.Date).alias("period_begin"))
 
+    # Zeros are kept because they can be the restated value of an older report.
+    # The exception is a statement with nothing but zeros, which was not filled.
+    is_filled = (
+        (pl.col("acc_value") != 0)
+        .any()
+        .over(
+            "cvm_id",
+            "is_consolidated",
+            "period_reference",
+            "period_begin",
+            "period_end",
+            pl.col("acc_code").str.head(1),
+        )
+    )
+    df = df.filter(is_filled)
+
     # In "itr_cia_aberta_2022.zip", as an example, 2742 rows are duplicated.
-    # Few of them have different values in "acc_value". Only one them will be kept.
+    # Few of them have different values in "acc_value". Only one them will be kept,
+    # giving preference to values other than zero.
     # REMOVE ALL VALUES OR MARK THESE ROWS AS ERRORS?
     check_duplicates_cols = select_cols.copy()
     check_duplicates_cols.remove("acc_value")
     df = (
         df.select(select_cols)
+        .sort(pl.col("acc_value") != 0, maintain_order=True)
         .unique(subset=check_duplicates_cols, keep="last", maintain_order=True)
         .with_columns(cs.string().cast(pl.Categorical))
     )
@@ -263,7 +298,7 @@ def process_file(raw_filename: str):
     print(f"{processed_filename} updated in silver cache")
 
 
-def process_files(filenames: List[str]):
+def process_files(filenames: list[str]):
     for filename in filenames:
         print(f"Processing file {filename}...")
         process_file(filename)
@@ -273,7 +308,7 @@ def run() -> bool:
     try:
         file_urls = get_file_urls()
     except requests.RequestException as exc:
-        existing_processed = list(PROCESSED_DIR.glob("*.parquet"))
+        existing_processed = get_processed_paths()
         if existing_processed:
             print(
                 "Could not reach CVM source; reusing processed parquet files from silver cache. "
