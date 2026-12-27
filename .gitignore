@@ -6,5 +6,4 @@ cache/
 data/
 release_staging/
 s3_snapshot/
-uv.lock
 .python-version
