@@ -7,21 +7,17 @@ from pathlib import Path
 
 import polars as pl
 import requests
-import urllib3
 
 from src.config import (
-    FINANCIALS_PARQUET,
-    RELEASE_STAGING_DIR,
     TRADED_COMPANIES_JSON,
     TRADES_PARQUET,
     ensure_directories,
 )
+from src.http import TIMEOUT, session
 
 ensure_directories()
-DATA_PATH = RELEASE_STAGING_DIR
 MAX_DAYS_BACK = 10
 CASH_MARKET = 10  # 'tpmerc' do mercado à vista
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
 def process_df(df: pl.DataFrame) -> pl.DataFrame:
@@ -119,7 +115,7 @@ def save_trades_file(session_date: date) -> Path | None:
     print("Nome do arquivo:", filename)
     print("URL: " + file_url)
 
-    r_trades = requests.get(file_url, stream=True, allow_redirects=True, verify=False)
+    r_trades = session.get(file_url, timeout=TIMEOUT)
     if r_trades.status_code != requests.codes.ok:
         return None
 
@@ -135,24 +131,17 @@ def string_to_base64(string):
 def get_listed_df():
     URL_BASE = "https://sistemaswebb3-listados.b3.com.br/listedCompaniesProxy/CompanyCall/GetInitialCompanies/"
 
-    # {"language":"pt-br","pageNumber":1,"pageSize":120}
-    code_b64 = "eyJsYW5ndWFnZSI6InB0LWJyIiwicGFnZU51bWJlciI6MSwicGFnZVNpemUiOjEyMH0="
-    url_listed = URL_BASE + code_b64
-
-    r = requests.get(url_listed, verify=False)
-    if r.status_code != requests.codes.ok:
-        raise SystemExit("Não há dados disponíveis")
-
     df = pl.DataFrame()
-    json_data = r.json()
-    total_pages = int(json_data["page"]["totalPages"])
-    page_numbers = list(range(1, total_pages + 1))
-    for page_number in page_numbers:
+    page_number = total_pages = 1
+    while page_number <= total_pages:
         params = {"language": "pt-br", "pageNumber": page_number, "pageSize": 120}
         code_b64 = string_to_base64(json.dumps(params, separators=(",", ":")))
-        url_listed = URL_BASE + code_b64
-        r = requests.get(url_listed, verify=False)
-        listed_dict = (r.json())["results"]
+        r = session.get(URL_BASE + code_b64, timeout=TIMEOUT)
+        r.raise_for_status()
+        json_data = r.json()
+        listed_dict = json_data["results"]
+        total_pages = int(json_data["page"]["totalPages"])
+        page_number += 1
 
         # Não precisa ler a coluna 'status' -> são todos 'A'
         cols = ["issuingCompany", "codeCVM", "segmentEng", "type"]
@@ -178,7 +167,7 @@ def get_listed_df():
     return df
 
 
-def save_last_trades_file() -> Path | None:
+def save_last_trades_file() -> Path:
     """Baixar o arquivo do último pregão disponível, a partir de ontem.
 
     Volta no tempo para passar por fins de semana, feriados e falhas da B3.
@@ -187,13 +176,11 @@ def save_last_trades_file() -> Path | None:
         filepath = save_trades_file(date.today() - timedelta(days=days_ago))
         if filepath is not None:
             return filepath
-    return None
+    raise RuntimeError(f"Nenhum pregão nos últimos {MAX_DAYS_BACK} dias")
 
 
-def build_trades_df() -> pl.DataFrame | None:
+def build_trades_df() -> pl.DataFrame:
     trades_filepath = save_last_trades_file()
-    if trades_filepath is None:
-        return None
     raw_df = read_raw_file(trades_filepath)
     trades_df = process_df(raw_df)
     listed_df = get_listed_df()
@@ -202,35 +189,8 @@ def build_trades_df() -> pl.DataFrame | None:
     return trades_df
 
 
-def run():
+def run() -> None:
     trades_df = build_trades_df()
-    if trades_df is None:
-        print(
-            f"Nenhum pregão nos últimos {MAX_DAYS_BACK} dias: "
-            "'trades.parquet' não foi atualizado"
-        )
-        if TRADED_COMPANIES_JSON.exists():
-            traded_companies = json.loads(
-                TRADED_COMPANIES_JSON.read_text(encoding="utf-8")
-            )
-        else:
-            traded_companies = []
-    else:
-        trades_df.write_parquet(TRADES_PARQUET, compression="zstd")
-        traded_companies = (
-            trades_df.select(pl.col("cvm_id").unique().sort()).to_series().to_list()
-        )
-        TRADED_COMPANIES_JSON.write_text(
-            json.dumps(traded_companies),
-            encoding="utf-8",
-        )
-
-    if not FINANCIALS_PARQUET.exists():
-        print("financials.parquet not found in release staging.")
-        return
-
-    print(
-        "Updated release assets: "
-        f"{TRADES_PARQUET.name if TRADES_PARQUET.exists() else 'trades.parquet skipped'}, "
-        f"{FINANCIALS_PARQUET.name}"
-    )
+    trades_df.write_parquet(TRADES_PARQUET, compression="zstd")
+    traded_companies = trades_df["cvm_id"].unique().sort().to_list()
+    TRADED_COMPANIES_JSON.write_text(json.dumps(traded_companies), encoding="utf-8")

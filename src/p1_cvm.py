@@ -6,31 +6,16 @@ from pathlib import Path
 import polars as pl
 import polars.selectors as cs
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 from src.config import (
     CVM_RAW_DIR,
-    FINANCIALS_PARQUET,
     PROCESSED_DIR,
     ensure_directories,
 )
+from src.http import TIMEOUT, session
 
 ensure_directories()
 
-session = requests.Session()
-retry_strategy = Retry(
-    total=5,
-    backoff_factor=1,
-    status_forcelist=[429, 500, 502, 503, 504],
-    allowed_methods=["GET", "HEAD"],
-)
-adapter = HTTPAdapter(max_retries=retry_strategy)
-session.mount("http://", adapter)
-session.mount("https://", adapter)
-
-PAGE_TIMEOUT = (10, 60)
-FILE_SIZE_TIMEOUT = (10, 60)
 DOWNLOAD_TIMEOUT = (10, 300)
 
 
@@ -41,15 +26,13 @@ def get_file_urls_in_page(cvm_url) -> list[str]:
     http://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/DFP/DADOS/dfp_cia_aberta_2020.zip
     http://dados.cvm.gov.br/dados/CIA_ABERTA/DOC/ITR/DADOS/itr_cia_aberta_2020.zip
     """
-    available_files = []
-    response = session.get(cvm_url, timeout=PAGE_TIMEOUT)
-    if response.status_code != requests.codes.ok:
-        return available_files
+    response = session.get(cvm_url, timeout=TIMEOUT)
+    response.raise_for_status()
     # Use a regular expression to match and extract all the file links
     matches = re.findall(r'href="(.+\.zip)"', response.text)
-    # Add matches to the file list
-    available_files.extend(matches)
-    available_files.sort()
+    if not matches:
+        raise RuntimeError(f"No files found in {cvm_url}")
+    available_files = sorted(matches)
     # Add the base url to the filename
     available_file_urls = [cvm_url + filename for filename in available_files]
     return available_file_urls
@@ -66,7 +49,7 @@ def get_file_urls() -> list[str]:
 
 
 def get_url_file_size(url: str) -> int:
-    response = session.get(url, stream=True, timeout=FILE_SIZE_TIMEOUT)
+    response = session.get(url, stream=True, timeout=TIMEOUT)
     response.raise_for_status()
     file_size = int(response.headers["content-length"])
     response.close()
@@ -304,32 +287,12 @@ def process_files(filenames: list[str]):
         process_file(filename)
 
 
-def run() -> bool:
-    try:
-        file_urls = get_file_urls()
-    except requests.RequestException as exc:
-        existing_processed = get_processed_paths()
-        if existing_processed:
-            print(
-                "Could not reach CVM source; reusing processed parquet files from silver cache. "
-                f"Reason: {exc}"
-            )
-            return True
-        if FINANCIALS_PARQUET.exists():
-            print(
-                "Could not reach CVM source and no silver cache is available; "
-                "reusing financials.parquet from release staging. "
-                f"Reason: {exc}"
-            )
-            return False
-        raise
-
-    changed_urls = build_changed_urls(file_urls)
+def run() -> None:
+    changed_urls = build_changed_urls(get_file_urls())
     if changed_urls:
         update_raw_files(changed_urls)
     filenames_to_process = build_filenames_to_process(changed_urls)
     if not filenames_to_process:
         print("No CVM files to process.")
-        return True
+        return
     process_files(filenames_to_process)
-    return True

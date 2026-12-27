@@ -13,15 +13,15 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.15"
 
       - name: Sync dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Download data from latest release
         env:
@@ -53,7 +53,11 @@ jobs:
             echo "No silver release found yet; starting from empty silver cache."
           fi
 
+      # Se a CVM ou a B3 falhar, os dados da outra são publicados mesmo assim.
+      # O último passo encerra o job com erro, para que a falha não passe batida.
       - name: Run update script
+        id: update
+        continue-on-error: true
         run: uv run python update.py
 
       - name: Publish gold release
@@ -98,6 +102,12 @@ jobs:
               --title "Silver cache" \
               --notes "Incremental CVM parquet cache for the pipeline."
           fi
+
+      - name: Report update failure
+        if: steps.update.outcome == 'failure'
+        run: |
+          echo "::error::Parte dos dados não foi atualizada. Veja o passo 'Run update script'."
+          exit 1
 
   # O GitHub desativa agendamentos após 60 dias sem commits no repositório.
   # Reativar o próprio workflow reinicia essa contagem.
