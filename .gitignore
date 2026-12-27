@@ -1,3 +1,5 @@
+datasets/
+previous/
 .venv/
 __pycache__/
 *.pyc

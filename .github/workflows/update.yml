@@ -103,8 +103,41 @@ jobs:
               --notes "Incremental CVM parquet cache for the pipeline."
           fi
 
+      # Datasets of FinLogic >= 0.9. The steps above only serve the older versions.
+      - name: Download previous datasets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p previous
+          TAG=$(gh release list --limit 100 --json tagName --jq '[.[].tagName | select(startswith("data-"))][0] // empty')
+          if [ -n "$TAG" ]; then
+            gh release download "$TAG" --pattern "accounts.parquet" --dir previous
+          fi
+
+      - name: Build and check datasets
+        run: uv run python -m finlogic_data cache/bronze/cvm/raw datasets previous
+
+      - name: Publish datasets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="data-$(TZ=America/Sao_Paulo date +%Y-%m-%d)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" datasets/*.parquet --clobber
+          else
+            gh release create "$TAG" datasets/*.parquet --title "$TAG" --notes "Daily update." --latest
+          fi
+
+      - name: Delete old datasets (keep the last 30)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --limit 100 --json tagName --jq '[.[].tagName | select(startswith("data-"))][30:][]' |
+            xargs -r -I {} gh release delete {} --yes --cleanup-tag
+
       - name: Report update failure
-        if: steps.update.outcome == 'failure'
+        if: always() && steps.update.outcome == 'failure'
         run: |
           echo "::error::Parte dos dados não foi atualizada. Veja o passo 'Run update script'."
           exit 1
