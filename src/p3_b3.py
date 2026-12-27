@@ -4,17 +4,23 @@ import tempfile
 import zipfile as zf
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Optional
 
 import polars as pl
 import requests
 import urllib3
 
-from src.config import FINANCIALS_PARQUET, RELEASE_STAGING_DIR, TRADED_COMPANIES_JSON, TRADES_PARQUET, ensure_directories
+from src.config import (
+    FINANCIALS_PARQUET,
+    RELEASE_STAGING_DIR,
+    TRADED_COMPANIES_JSON,
+    TRADES_PARQUET,
+    ensure_directories,
+)
 
 ensure_directories()
 DATA_PATH = RELEASE_STAGING_DIR
 MAX_DAYS_BACK = 10
+CASH_MARKET = 10  # 'tpmerc' do mercado à vista
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -36,7 +42,7 @@ def process_df(df: pl.DataFrame) -> pl.DataFrame:
         .with_columns(pl.col("volume").truediv(100))
         .with_columns((pl.col("close_price") / (pl.col("fatcot"))).alias("close_price"))
         .with_columns(pl.col("codbdi").is_in([7, 8]).alias("is_restructuring"))
-        .filter(pl.col("tpmerc") == 10)
+        .filter(pl.col("tpmerc") == CASH_MARKET)
         .filter(pl.col("codbdi").is_in([2, 7, 8]))
         .filter(pl.col("fatcot") != 0)
         .drop("full_str", "tpmerc", "fatcot", "codbdi")
@@ -103,7 +109,7 @@ def read_raw_file(filepath) -> pl.DataFrame:
     return df
 
 
-def save_trades_file(session_date: date) -> Optional[Path]:
+def save_trades_file(session_date: date) -> Path | None:
     # Filename example: COTAHIST_D27122021.ZIP
     # File URL example: https://bvmf.bmfbovespa.com.br/InstDados/SerHist/COTAHIST_D14072023.ZIP
     formated_session_date = session_date.strftime("%d%m%Y")
@@ -114,7 +120,7 @@ def save_trades_file(session_date: date) -> Optional[Path]:
     print("URL: " + file_url)
 
     r_trades = requests.get(file_url, stream=True, allow_redirects=True, verify=False)
-    if r_trades.status_code != 200:
+    if r_trades.status_code != requests.codes.ok:
         return None
 
     filepath = Path("/tmp") / filename
@@ -134,7 +140,7 @@ def get_listed_df():
     url_listed = URL_BASE + code_b64
 
     r = requests.get(url_listed, verify=False)
-    if r.status_code != 200:
+    if r.status_code != requests.codes.ok:
         raise SystemExit("Não há dados disponíveis")
 
     df = pl.DataFrame()
@@ -142,9 +148,8 @@ def get_listed_df():
     total_pages = int(json_data["page"]["totalPages"])
     page_numbers = list(range(1, total_pages + 1))
     for page_number in page_numbers:
-        code_b64 = string_to_base64(
-            '{"language":"pt-br","pageNumber":%d,"pageSize":120}' % page_number
-        )
+        params = {"language": "pt-br", "pageNumber": page_number, "pageSize": 120}
+        code_b64 = string_to_base64(json.dumps(params, separators=(",", ":")))
         url_listed = URL_BASE + code_b64
         r = requests.get(url_listed, verify=False)
         listed_dict = (r.json())["results"]
@@ -173,7 +178,7 @@ def get_listed_df():
     return df
 
 
-def save_last_trades_file() -> Optional[Path]:
+def save_last_trades_file() -> Path | None:
     """Baixar o arquivo do último pregão disponível, a partir de ontem.
 
     Volta no tempo para passar por fins de semana, feriados e falhas da B3.
@@ -185,7 +190,7 @@ def save_last_trades_file() -> Optional[Path]:
     return None
 
 
-def build_trades_df() -> Optional[pl.DataFrame]:
+def build_trades_df() -> pl.DataFrame | None:
     trades_filepath = save_last_trades_file()
     if trades_filepath is None:
         return None
@@ -205,7 +210,9 @@ def run():
             "'trades.parquet' não foi atualizado"
         )
         if TRADED_COMPANIES_JSON.exists():
-            traded_companies = json.loads(TRADED_COMPANIES_JSON.read_text(encoding="utf-8"))
+            traded_companies = json.loads(
+                TRADED_COMPANIES_JSON.read_text(encoding="utf-8")
+            )
         else:
             traded_companies = []
     else:

@@ -3,18 +3,34 @@ name = "finlogic-data"
 version = "0.1.0"
 description = "Data update jobs for FinLogic."
 readme = "README.md"
-# Aceita qualquer patch da linha 3.14, mas bloqueia minors futuras como 3.15.
-requires-python = ">=3.14,<3.15"
+# Aceita qualquer patch da linha 3.15, mas bloqueia minors futuras como 3.16.
+requires-python = ">=3.15,<3.16"
 dependencies = [
-    "polars",
+    "polars>=2.0",
     "requests",
 ]
 
 [dependency-groups]
 dev = [
     "ipykernel",
+    "pytest",
     "ruff",
+    "ty",
 ]
 
 [tool.uv]
+# Usa somente o Python instalado pelo uv, nunca o do sistema ou do Homebrew.
+python-preference = "only-managed"
 package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+preview = true
+select = ["I", "F", "E", "W", "PL", "PT", "UP"]
+ignore = ["E501", "PLR0913"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["PLR2004"]
