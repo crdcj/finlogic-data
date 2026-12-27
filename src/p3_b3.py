@@ -79,7 +79,7 @@ def read_raw_file(filepath) -> pl.DataFrame:
         "tpmerc": (24, 3),
         "stock_type": (39, 12),
         "close_price": (108, 13),
-        "volume": (170, 17),
+        "volume": (170, 18),
         "fatcot": (210, 7),
     }
     column_names = list(column_ranges.keys())
